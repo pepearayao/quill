@@ -86,8 +86,13 @@ enum DoctorReport {
                 remediation: nil
             )
         }
-        let cache = AsrModels.defaultCacheDirectory(for: .v2)
-        if AsrModels.modelsExist(at: cache, version: .v2) {
+        let engine = Config.transcriptionEngine()
+        if engine == "whisper" || engine == "whisper.cpp" {
+            return checkWhisper()
+        }
+
+        let cache = AsrModels.defaultCacheDirectory(for: .v3)
+        if AsrModels.modelsExist(at: cache, version: .v3) {
             return Check(name: "transcription", status: .ok, remediation: nil)
         }
         return Check(
@@ -95,6 +100,40 @@ enum DoctorReport {
             status: .warn("parakeet models not downloaded (~600 MB)"),
             remediation: "downloads automatically on first transcription — record a short test session while online"
         )
+    }
+
+    /// Whisper is an out-of-process engine, so both halves of the install can
+    /// go missing independently. Report which one.
+    private static func checkWhisper() -> Check {
+        guard WhisperEngine.locateBinary(override: Config.whisperBinary()) != nil else {
+            return Check(
+                name: "transcription",
+                status: .fail("whisper-cli not installed"),
+                remediation: "brew install whisper-cpp"
+            )
+        }
+        let candidates = WhisperEngine.modelCandidates(override: Config.whisperModel())
+        guard candidates.contains(where: {
+            FileManager.default.fileExists(atPath: $0.path)
+        }) else {
+            return Check(
+                name: "transcription",
+                status: .fail("no whisper model in \(WhisperEngine.defaultModelDirectory.path)"),
+                remediation: "download ggml-large-v3.bin from huggingface.co/ggerganov/whisper.cpp"
+            )
+        }
+
+        let vad = WhisperEngine.defaultModelDirectory
+            .appendingPathComponent("ggml-silero-v5.1.2.bin")
+        guard FileManager.default.fileExists(atPath: vad.path) else {
+            return Check(
+                name: "transcription",
+                status: .warn("whisper ok, but no VAD model — silence may transcribe as hallucinated text"),
+                remediation: "download ggml-silero-v5.1.2.bin from huggingface.co/ggml-org/whisper-vad into "
+                    + WhisperEngine.defaultModelDirectory.path
+            )
+        }
+        return Check(name: "transcription", status: .ok, remediation: nil)
     }
 
     static func print(_ checks: [Check]) {

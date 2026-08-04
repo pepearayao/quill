@@ -51,12 +51,39 @@ written is still readable.
 
 ## Transcription
 
-Built in, on-device, automatic. The default engine is **Parakeet TDT 0.6B v2**
-(English) via [FluidAudio](https://github.com/FluidInference/FluidAudio)'s
-Core ML port — roughly 20 seconds per hour of audio on Apple Silicon. Models
-(~600 MB) download once on first transcription; `quill doctor` tells you
-whether they're already cached so you're never downloading after an important
-meeting.
+Built in, on-device, automatic. Two engines ship, selected by
+`transcription.engine`:
+
+**`parakeet`** (default) — Parakeet TDT 0.6B v3 via
+[FluidAudio](https://github.com/FluidInference/FluidAudio)'s Core ML port,
+roughly 20 seconds per hour of audio on Apple Silicon. Models (~600 MB)
+download once on first transcription; `quill doctor` tells you whether they're
+already cached so you're never downloading after an important meeting. Fast,
+zero setup, and the right pick for English.
+
+**`whisper`** — Whisper large-v3 via
+[whisper.cpp](https://github.com/ggerganov/whisper.cpp). Use this for anything
+that isn't English. Parakeet cannot be told what language it's hearing: the
+`language:` hint FluidAudio exposes filters candidate tokens by Unicode
+*script*, and Spanish and English are both Latin, so on Spanish speech parakeet
+drifts into confident English nonsense with no knob to stop it. Whisper
+conditions its decoder on a real language token and detects that language
+itself, so alternating languages need no config change between meetings. The
+cost is speed: ~7 minutes per hour-long track instead of ~11 seconds.
+
+Whisper needs two things `quill doctor` will check for you:
+
+```sh
+brew install whisper-cpp
+# into ~/.local/share/whisper-models/ :
+#   ggml-large-v3.bin        huggingface.co/ggerganov/whisper.cpp
+#   ggml-silero-v5.1.2.bin   huggingface.co/ggml-org/whisper-vad
+```
+
+The VAD model isn't optional in practice. Echo cancellation leaves the mic
+track near-silent while the other person talks, and Whisper hallucinates
+confident text into silence; VAD drops those stretches before decoding, and
+feeds language detection real speech instead of a silent opening.
 
 Each track is transcribed separately, shifted by its start offset so both
 share one clock, and merged by timestamp. Jobs run in a serial queue — you can
@@ -65,8 +92,8 @@ on next launch (the filesystem is the queue: a session with `meta.json` but no
 `transcript.json` is pending). Failures append to the session's
 `transcribe.log` and never block later jobs.
 
-The engine sits behind a small protocol; a Whisper engine (WhisperKit
-large-v3-turbo) is planned as the fallback / re-transcription option.
+If whisper is configured but its binary or model is missing, quill warns on
+stderr and falls back to parakeet rather than dropping the transcript.
 
 ## Config
 
@@ -75,7 +102,11 @@ Optional, at `~/.config/quill/config.json`:
 ```json
 {
   "recordings_dir": "~/Recordings",
-  "transcription": { "enabled": true, "engine": "parakeet" },
+  "transcription": {
+    "enabled": true,
+    "engine": "whisper",
+    "language": "auto"
+  },
   "on_stop": "my-hook"
 }
 ```
@@ -83,6 +114,12 @@ Optional, at `~/.config/quill/config.json`:
 - `recordings_dir` — where sessions land. Resolution order: `--out` flag >
   config > `~/Recordings`.
 - `transcription.enabled` — set `false` to just record.
+- `transcription.engine` — `parakeet` (default) or `whisper`.
+- `transcription.language` — whisper only. `auto` (default) detects per track;
+  set `es` / `en` / … to force one. Forcing helps when a session opens with
+  small talk in another language.
+- `transcription.whisper_binary`, `transcription.whisper_model` — explicit
+  paths, if yours live outside the locations above.
 - `mic_voice_processing` — Apple's echo cancellation on the mic (default off).
   Set `true` when recording meetings through the speakers, so playback doesn't
   bleed into the mic track and get transcribed twice as "me". The trade: while
@@ -112,6 +149,7 @@ quill install --uninstall
 - **AVAudioEngine** — mic capture
 - **AVAudioFile** — streaming AAC encode into CAF
 - **FluidAudio / Parakeet** — on-device Core ML transcription
+- **whisper.cpp / Whisper large-v3** — optional multilingual transcription
 - **NSStatusItem** — the whole UI
 
 ## Gotchas

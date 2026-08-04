@@ -142,13 +142,35 @@ actor TranscriptionCoordinator {
 
     private func preparedEngine() async throws -> TranscriptionEngine {
         if let engine { return engine }
+
         let configured = Config.transcriptionEngine()
-        if configured != "parakeet" {
+        let engine: TranscriptionEngine
+        switch configured {
+        case "whisper", "whisper.cpp":
+            // A missing binary or model is a setup problem, not a transient
+            // one — fall back so the session still gets a transcript, and say
+            // why rather than silently producing worse output.
+            do {
+                engine = try WhisperEngine(
+                    language: Config.transcriptionLanguage(),
+                    binaryOverride: Config.whisperBinary(),
+                    modelOverride: Config.whisperModel()
+                )
+            } catch {
+                FileHandle.standardError.write(Data(
+                    "warning: whisper unavailable (\(error)) — falling back to parakeet\n".utf8
+                ))
+                engine = ParakeetEngine()
+            }
+        case "parakeet":
+            engine = ParakeetEngine()
+        default:
             FileHandle.standardError.write(Data(
                 "warning: unknown transcription engine \"\(configured)\" — using parakeet\n".utf8
             ))
+            engine = ParakeetEngine()
         }
-        let engine = ParakeetEngine()
+
         try await engine.prepare()
         self.engine = engine
         return engine

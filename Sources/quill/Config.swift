@@ -4,7 +4,11 @@ import Foundation
 ///
 ///     {
 ///       "recordings_dir": "~/Recordings",
-///       "transcription": { "enabled": true, "engine": "parakeet" },
+///       "transcription": {
+///         "enabled": true,
+///         "engine": "whisper",
+///         "language": "auto"
+///       },
 ///       "mic_voice_processing": true,
 ///       "on_stop": "my-hook"
 ///     }
@@ -38,10 +42,31 @@ enum Config {
         transcription()?["enabled"] as? Bool ?? true
     }
 
-    /// Configured engine name. Only "parakeet" ships today; the coordinator
-    /// warns and falls back for anything else.
+    /// Configured engine name: "parakeet" (on-device Core ML, English-only in
+    /// practice) or "whisper" (whisper.cpp, multilingual). The coordinator
+    /// warns and falls back to parakeet for anything else.
     static func transcriptionEngine() -> String {
         transcription()?["engine"] as? String ?? "parakeet"
+    }
+
+    /// Language code forced on the whisper decoder ("es", "en", …), or nil to
+    /// let whisper detect it per track. Default nil: the point of whisper here
+    /// is that alternating languages need no config change between meetings.
+    static func transcriptionLanguage() -> String? {
+        guard let lang = transcription()?["language"] as? String,
+              !lang.isEmpty, lang != "auto"
+        else { return nil }
+        return lang
+    }
+
+    /// Explicit whisper-cli path, for installs outside the usual prefixes.
+    static func whisperBinary() -> String? {
+        transcription()?["whisper_binary"] as? String
+    }
+
+    /// Explicit whisper model path, overriding the ~/.local/share lookup.
+    static func whisperModel() -> String? {
+        transcription()?["whisper_model"] as? String
     }
 
     private static func transcription() -> [String: Any]? {
