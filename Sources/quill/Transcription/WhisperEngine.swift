@@ -204,9 +204,15 @@ actor WhisperEngine: TranscriptionEngine {
         task.arguments = args
         let errPipe = Pipe()
         task.standardError = errPipe
-        task.standardOutput = Pipe()
+        // `-np` still echoes every decoded segment to stdout — an hour of
+        // transcript on a long meeting. A pipe nobody reads fills at 64 KB and
+        // whisper blocks in fflush forever, so send stdout nowhere: `-oj` has
+        // already written the same result to out.json, which is what we parse.
+        task.standardOutput = FileHandle.nullDevice
         try task.run()
         // Drain before waiting: a full pipe buffer would deadlock the child.
+        // stderr is now the only pipe, so draining it to EOF can't starve
+        // another one the way reading it ahead of stdout did.
         let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
         task.waitUntilExit()
         return (task.terminationStatus, String(data: errData, encoding: .utf8) ?? "")
