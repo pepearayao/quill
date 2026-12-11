@@ -125,7 +125,10 @@ Optional, at `~/.config/quill/config.json`:
   bleed into the mic track and get transcribed twice as "me". The trade: while
   the voice unit is live, macOS ducks other playback slightly (`.min` ducking
   is configured, but it can't be zeroed). On headphones there's no echo to
-  cancel, so raw capture is the better default.
+  cancel, so raw capture is the better default. **Warning:** on the built-in
+  MacBook mic, quill's voice unit can leave the call app with a much quieter
+  mic — the other side hears you very low. Keep it off if that happens;
+  Bluetooth headsets such as AirPods are not affected.
 - `on_stop` — shell command spawned with the session directory as its
   argument, **after the transcript is written** (or right after recording if
   transcription is disabled). Wire it to whatever comes next: summarization,

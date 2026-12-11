@@ -9,7 +9,7 @@ import Foundation
 ///         "engine": "whisper",
 ///         "language": "auto"
 ///       },
-///       "mic_voice_processing": true,
+///       "mic_voice_processing": false,
 ///       "on_stop": "my-hook"
 ///     }
 ///
@@ -77,7 +77,9 @@ enum Config {
     /// speaker playback doesn't bleed into the mic track and get transcribed
     /// as "me". Default off — the live voice unit ducks all other playback,
     /// and on headphones there's no echo to cancel anyway. Set true when
-    /// recording meetings through the speakers.
+    /// recording meetings through the speakers — but on the built-in MacBook
+    /// mic the live voice unit can make the call app's mic much quieter, so
+    /// the other side hears you very low.
     static func micVoiceProcessing() -> Bool {
         load()?["mic_voice_processing"] as? Bool ?? false
     }
