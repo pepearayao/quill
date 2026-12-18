@@ -83,6 +83,10 @@ final class AppController {
     private let transcription = TranscriptionCoordinator()
     private var session: RecordingSession?
     private var ticker: Timer?
+    private var callDetector: CallDetector?
+    /// The live session was started by the call detector, so the end of the
+    /// call stops it. A manual recording is never stopped by the detector.
+    private var autoStarted = false
 
     init(root: URL) {
         self.root = root
@@ -90,6 +94,14 @@ final class AppController {
         menuBar.onOpenFolder = { [weak self] in self?.openFolder() }
         menuBar.onQuit = { [weak self] in self?.shutdown() }
         menuBar.update(recording: false, elapsed: nil)
+
+        if Config.autoRecord() {
+            let detector = CallDetector()
+            detector.onCallStarted = { [weak self] name in self?.callStarted(name) }
+            detector.onCallEnded = { [weak self] in self?.callEnded() }
+            detector.start()
+            callDetector = detector
+        }
 
         Task { [transcription, root] in
             await transcription.setStatusHandler { status in
@@ -113,6 +125,21 @@ final class AppController {
         } else {
             stopSession()
         }
+    }
+
+    private func callStarted(_ name: String) {
+        guard session == nil else { return }
+        FileHandle.standardError.write(Data("call detected · \(name)\n".utf8))
+        startSession()
+        guard session != nil else { return }
+        autoStarted = true
+        notifyUser(title: "quill — recording", body: "\(name) call started")
+    }
+
+    private func callEnded() {
+        guard autoStarted else { return }
+        FileHandle.standardError.write(Data("call ended\n".utf8))
+        stopSession()
     }
 
     private func startSession() {
@@ -141,6 +168,7 @@ final class AppController {
             "○ stopped · \(elapsed) · \(session.dir.path)\n".utf8
         ))
         self.session = nil
+        autoStarted = false
         ticker?.invalidate()
         ticker = nil
         menuBar.update(recording: false, elapsed: nil)

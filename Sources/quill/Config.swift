@@ -10,6 +10,7 @@ import Foundation
 ///         "language": "auto"
 ///       },
 ///       "mic_voice_processing": false,
+///       "auto_record": false,
 ///       "on_stop": "my-hook"
 ///     }
 ///
@@ -82,6 +83,12 @@ enum Config {
     /// the other side hears you very low.
     static func micVoiceProcessing() -> Bool {
         load()?["mic_voice_processing"] as? Bool ?? false
+    }
+
+    /// Start recording when a WhatsApp call or a Google Meet meeting opens
+    /// the mic, and stop when the call ends. Default off.
+    static func autoRecord() -> Bool {
+        load()?["auto_record"] as? Bool ?? false
     }
 
     /// Parse the config file. A malformed config is reported on stderr rather

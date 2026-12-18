@@ -107,6 +107,7 @@ Optional, at `~/.config/quill/config.json`:
     "engine": "whisper",
     "language": "auto"
   },
+  "auto_record": true,
   "on_stop": "my-hook"
 }
 ```
@@ -129,6 +130,16 @@ Optional, at `~/.config/quill/config.json`:
   MacBook mic, quill's voice unit can leave the call app with a much quieter
   mic — the other side hears you very low. Keep it off if that happens;
   Bluetooth headsets such as AirPods are not affected.
+- `auto_record` — start recording when a call starts and stop it 10 seconds
+  after the call ends (default off). quill watches which processes read the
+  mic: WhatsApp counts at once; a browser (Chrome, Brave, Edge, Safari) counts
+  only when one of its tabs shows `meet.google.com`. quill reads the tab URLs
+  through AppleScript, so the first Meet call prompts for the Automation
+  permission per browser — if it was denied, enable quill in System Settings →
+  Privacy & Security → Automation. Meet opens the mic on its pre-join screen,
+  so the recording starts there; WhatsApp opens it while an outgoing call
+  rings. A recording you start by hand is never stopped automatically, and a
+  recording you stop by hand mid-call does not restart until the next call.
 - `on_stop` — shell command spawned with the session directory as its
   argument, **after the transcript is written** (or right after recording if
   transcription is disabled). Wire it to whatever comes next: summarization,
@@ -157,6 +168,8 @@ quill install --uninstall
 
 ## Gotchas
 
+- With `auto_record`, any site that uses the mic while a Meet tab is open in
+  the same browser also starts a recording.
 - A global tap records *everything* the Mac plays — notification dings,
   music, all of it. Don't play Spotify during meetings (or ask for a
   per-process picker if it bothers you).
