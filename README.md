@@ -173,6 +173,10 @@ quill install --uninstall
 - A global tap records *everything* the Mac plays — notification dings,
   music, all of it. Don't play Spotify during meetings (or ask for a
   per-process picker if it bothers you).
+- When the mic route changes mid-recording (a call app opens its voice unit,
+  a headset connects), macOS stops quill's mic capture. quill restarts it,
+  fills the gap with silence so both tracks stay aligned, and notifies you if
+  the mic stays gone for more than 10 seconds.
 - If recordings come out silent, check System Settings → Privacy & Security →
   Screen & System Audio Recording.
 - Parakeet v2 is English-only. Other languages will come with the Whisper

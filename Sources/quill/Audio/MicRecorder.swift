@@ -16,10 +16,17 @@ import Foundation
 ///   multichannel aggregate in place of the microphone (rca-002). Discrete
 ///   channels carry no spatial roles, so `AVAudioConverter` has no downmix
 ///   matrix and returns success having written digital zeros.
+/// - The route also changes *during* a session: a call app opening its voice
+///   unit, a headset connecting. AVAudioEngine then stops itself and posts
+///   `AVAudioEngineConfigurationChange`; nothing restarts it. Unhandled, a
+///   recording started before the call kept 8 seconds of an hour-long mic track.
 ///
-/// Both failures look identical from the outside: callbacks arrive on time,
-/// full of silence. So every path is guarded by a first-second liveness check
-/// that restarts capture on the next rung rather than recording a silent
+/// So capture is rebuilt on a fresh engine whenever the route changes or the
+/// buffers stop arriving, and every rebuild writes into the same file: the
+/// file has one fixed format, each route is resampled to it, and the time the
+/// rebuild took is filled with silence so the mic track stays aligned with
+/// the system track. Every route is also guarded by a first-second liveness
+/// check that moves capture to the next rung rather than recording a silent
 /// meeting. The rungs are ordered by measured signal on a route degraded by
 /// another app's voice unit: the voice unit recovers a mic-level track
 /// (RMS -66 dB, against a -60 dB undisturbed baseline), while the raw route's
@@ -34,7 +41,7 @@ final class MicRecorder: @unchecked Sendable {
             switch self {
             case .engineStartFailed(let e): return "mic engine start failed: \(e)"
             case .fileCreationFailed(let e): return "mic file creation failed: \(e)"
-            case .formatUnsupported(let f): return "can't downmix mic format \(f)"
+            case .formatUnsupported(let f): return "can't convert mic format \(f)"
             }
         }
     }
@@ -57,7 +64,7 @@ final class MicRecorder: @unchecked Sendable {
 
     /// How a raw-path buffer becomes one mono channel.
     private enum Downmix {
-        /// The route is already the mono client format — write it as it lands.
+        /// The route is already the mono client format — use it as it lands.
         case passthrough
         /// Take channel 0 and drop the rest.
         case firstChannel
@@ -73,54 +80,128 @@ final class MicRecorder: @unchecked Sendable {
         }
     }
 
+    /// The one format of the mic track, whatever route each part came from.
+    private static let fileFormat = AVAudioFormat(
+        commonFormat: .pcmFormatFloat32,
+        sampleRate: 48_000,
+        channels: 1,
+        interleaved: false
+    )!
+
+    /// No buffer for this long means capture died without telling us.
+    private static let stallTimeout: TimeInterval = 3
+    /// Tell the user once the mic has been gone this long.
+    private static let outageNoticeAfter: TimeInterval = 10
+
+    // Main-thread state.
     private var engine = AVAudioEngine()
-    private var file: AVAudioFile?
+    private var configObserver: NSObjectProtocol?
+    private var watchdog: Timer?
     private var url: URL?
     private(set) var isRecording = false
+    private var rung: Rung = .raw
+    /// Rungs already attempted on this route, so escalation always moves on
+    /// and can never cycle between two paths. Cleared when the route changes.
+    private var tried: Set<Rung> = []
+    /// When the current capture was (re)built; a stall counts from here.
+    private var attachedAt = Date()
+    /// Start of the current mic outage, nil while audio flows.
+    private var outageSince: Date?
+    private var outageNotified = false
+    private var silenceNotified = false
+
+    // Writer state, shared between the tap thread and main; guarded by `lock`.
+    private let lock = NSLock()
+    private var file: AVAudioFile?
+    /// Only buffers of the current capture are written; a late buffer from a
+    /// torn-down engine is dropped.
+    private var generation = 0
+    private var framesWritten: AVAudioFramePosition = 0
+    private var firstFrames: AVAudioFramePosition = 0
+    /// The next buffer is the first of a rebuilt capture: fill the gap first.
+    private var padBeforeNext = false
+    private var lastBufferAt: Date?
+    private var writeFailed = false
+    private var _firstBufferAt: Date?
+
     /// Wall-clock time of the first captured buffer — the track's true start,
     /// used to offset-align the two tracks' transcript timestamps.
-    private(set) var firstBufferAt: Date?
-
-    // Liveness check state. Written from the tap callback until it settles,
-    // read on main when deciding to escalate.
-    private var livenessFrames = 0
-    private var livenessPeak: Float = 0
-    private var livenessSettled = false
-    private var livenessCheckFrames = 48_000
-
-    private var rung: Rung = .raw
-    /// Rungs already attempted this session, so escalation always moves on and
-    /// can never cycle between two paths.
-    private var tried: Set<Rung> = []
+    var firstBufferAt: Date? { lock.withLock { _firstBufferAt } }
 
     /// Start capturing the mic, encoding AAC into `url` (use a .caf extension
     /// — CAF needs no finalization pass, so a crash loses nothing written).
     func start(writingTo url: URL) throws {
         guard !isRecording else { return }
         self.url = url
+        let newFile: AVAudioFile
+        do {
+            newFile = try AVAudioFile(
+                forWriting: url,
+                settings: [
+                    AVFormatIDKey: kAudioFormatMPEG4AAC,
+                    AVSampleRateKey: Self.fileFormat.sampleRate,
+                    AVNumberOfChannelsKey: 1,
+                ],
+                commonFormat: Self.fileFormat.commonFormat,
+                interleaved: Self.fileFormat.isInterleaved
+            )
+        } catch {
+            throw RecorderError.fileCreationFailed(error)
+        }
+        lock.withLock {
+            file = newFile
+            framesWritten = 0
+            firstFrames = 0
+            padBeforeNext = false
+            lastBufferAt = nil
+            writeFailed = false
+            _firstBufferAt = nil
+        }
         tried = []
-        try attach(Config.micVoiceProcessing() ? .voiceUnit : .raw)
+        outageSince = nil
+        outageNotified = false
+        silenceNotified = false
+        do {
+            try attach(Self.preferredRung)
+        } catch {
+            lock.withLock { file = nil }
+            throw error
+        }
         isRecording = true
+
+        let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
+            self?.checkHealth()
+        }
+        // Common modes: the default mode pauses while the menu is open.
+        RunLoop.main.add(timer, forMode: .common)
+        watchdog = timer
     }
 
     /// Stop capturing and finalize the file. Idempotent.
     func stop() {
         guard isRecording else { return }
         isRecording = false
-        engine.stop()
-        engine.inputNode.removeTap(onBus: 0)
-        file = nil
+        watchdog?.invalidate()
+        watchdog = nil
+        detach()
+        lock.withLock { file = nil }
+    }
+
+    private static var preferredRung: Rung {
+        Config.micVoiceProcessing() ? .voiceUnit : .raw
     }
 
     // MARK: - Graph
 
-    /// Build the engine graph, create the AAC file, and start capture. Called
-    /// once at start and again on each escalation.
+    /// Build a fresh engine graph on `requested` and start capture into the
+    /// open file. Called at start, after a route change or stall, and on each
+    /// escalation; the caller has already detached the previous engine.
     private func attach(_ requested: Rung) throws {
         var rung = requested
         tried.insert(rung)
+        attachedAt = Date()
 
-        engine = AVAudioEngine()
+        let engine = AVAudioEngine()
         let input = engine.inputNode
 
         if rung == .voiceUnit {
@@ -151,42 +232,31 @@ final class MicRecorder: @unchecked Sendable {
             return try attach(.voiceUnit)
         }
 
-        // One explicit mono client format. With voice processing this is the
-        // Voice I/O boundary format on both sides of the duplex unit — never
-        // accept the inherited multichannel route format (a 9-channel device
-        // yielded digital silence). Raw capture reduces to the same shape;
-        // speech models want one channel anyway.
-        guard let monoFormat = AVAudioFormat(
-            commonFormat: .pcmFormatFloat32,
-            sampleRate: inputFormat.sampleRate,
-            channels: 1,
-            interleaved: false
-        ) else {
+        // One explicit mono client format at the route's rate. With voice
+        // processing this is the Voice I/O boundary format on both sides of
+        // the duplex unit — never accept the inherited multichannel route
+        // format (a 9-channel device yielded digital silence). Raw capture
+        // reduces to the same shape; speech models want one channel anyway.
+        guard inputFormat.sampleRate > 0,
+              let monoFormat = AVAudioFormat(
+                  commonFormat: .pcmFormatFloat32,
+                  sampleRate: inputFormat.sampleRate,
+                  channels: 1,
+                  interleaved: false
+              )
+        else {
             throw RecorderError.formatUnsupported(inputFormat)
         }
 
-        let settings: [String: Any] = [
-            AVFormatIDKey: kAudioFormatMPEG4AAC,
-            AVSampleRateKey: monoFormat.sampleRate,
-            AVNumberOfChannelsKey: 1,
-        ]
-        do {
-            file = try AVAudioFile(
-                forWriting: url!,
-                settings: settings,
-                commonFormat: monoFormat.commonFormat,
-                interleaved: monoFormat.isInterleaved
-            )
-        } catch {
-            throw RecorderError.fileCreationFailed(error)
+        var resampler: AVAudioConverter?
+        if monoFormat.sampleRate != Self.fileFormat.sampleRate {
+            guard let converter = AVAudioConverter(from: monoFormat, to: Self.fileFormat) else {
+                throw RecorderError.formatUnsupported(monoFormat)
+            }
+            resampler = converter
         }
 
-        livenessFrames = 0
-        livenessPeak = 0
-        livenessSettled = false
-        livenessCheckFrames = Int(monoFormat.sampleRate)
-        self.rung = rung
-
+        let downmix: Downmix?
         var label = "voiceUnit"
         if rung == .voiceUnit {
             // Complete the duplex graph: VoiceProcessingIO must render to an
@@ -194,7 +264,7 @@ final class MicRecorder: @unchecked Sendable {
             // has no sources — nothing is monitored or played — its connection
             // exists solely to give the unit a formatted output path.
             engine.connect(engine.mainMixerNode, to: engine.outputNode, format: monoFormat)
-            installTap(on: input, format: monoFormat, downmix: nil, monoFormat: monoFormat)
+            downmix = nil
         } else {
             let strategy = try Self.downmix(
                 from: inputFormat,
@@ -202,7 +272,31 @@ final class MicRecorder: @unchecked Sendable {
                 forcingFirstChannel: rung == .rawFirstChannel
             )
             label = strategy.label
-            installTap(on: input, format: inputFormat, downmix: strategy, monoFormat: monoFormat)
+            downmix = strategy
+        }
+
+        let capture = Capture(
+            generation: lock.withLock { () -> Int in
+                generation += 1
+                // A rebuilt capture continues the open file: pad the gap.
+                padBeforeNext = _firstBufferAt != nil
+                return generation
+            },
+            downmix: downmix,
+            monoFormat: monoFormat,
+            resampler: resampler
+        )
+        input.installTap(
+            onBus: 0,
+            bufferSize: 4096,
+            format: downmix == nil ? monoFormat : inputFormat
+        ) { [weak self] buffer, _ in
+            guard let self, let mono = capture.toFileFormat(buffer) else { return }
+            let silent = capture.noteLiveness(mono)
+            self.write(mono, generation: capture.generation)
+            if silent {
+                DispatchQueue.main.async { self.escalate(generation: capture.generation) }
+            }
         }
 
         engine.prepare()
@@ -210,42 +304,172 @@ final class MicRecorder: @unchecked Sendable {
             try engine.start()
         } catch {
             input.removeTap(onBus: 0)
-            file = nil
             throw RecorderError.engineStartFailed(error)
         }
 
+        self.engine = engine
+        self.rung = rung
+        configObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: engine,
+            queue: .main
+        ) { [weak self] note in
+            self?.configurationChanged(note.object as AnyObject?)
+        }
+
         let report = "mic: voiceProcessing=\(input.isVoiceProcessingEnabled) "
-            + "input=\(input.outputFormat(forBus: 0)) tap=\(monoFormat) downmix=\(label)\n"
+            + "input=\(input.outputFormat(forBus: 0)) tap=\(monoFormat) downmix=\(label)"
+            + (resampler == nil ? "" : " resample=\(Int(monoFormat.sampleRate))→\(Int(Self.fileFormat.sampleRate))")
+            + "\n"
         FileHandle.standardError.write(Data(report.utf8))
     }
 
-    /// Install the capture tap. `downmix` is nil on the voice-processing path,
-    /// where the unit already converts to the mono client format for us.
-    private func installTap(
-        on input: AVAudioInputNode,
-        format: AVAudioFormat,
-        downmix: Downmix?,
-        monoFormat: AVAudioFormat
-    ) {
-        input.installTap(onBus: 0, bufferSize: 4096, format: format) { [weak self] buffer, _ in
-            guard let self, let file = self.file else { return }
-            if self.firstBufferAt == nil { self.firstBufferAt = Date() }
+    /// Stop the current engine and forget it. Its late buffers are dropped
+    /// by the generation check in `write`.
+    private func detach() {
+        if let configObserver {
+            NotificationCenter.default.removeObserver(configObserver)
+        }
+        configObserver = nil
+        engine.stop()
+        engine.inputNode.removeTap(onBus: 0)
+    }
 
-            let mono: AVAudioPCMBuffer
-            if let downmix {
-                guard let reduced = self.reduce(buffer, using: downmix, to: monoFormat) else { return }
-                mono = reduced
-            } else {
-                mono = buffer
+    /// Rebuild capture from the preferred rung: the route changed, so what
+    /// the earlier route taught us no longer holds. A failed rebuild is
+    /// retried by the watchdog.
+    private func rebuild(_ reason: String) {
+        guard isRecording else { return }
+        warn("\(reason) — restarting mic capture")
+        detach()
+        tried = []
+        do {
+            try attach(Self.preferredRung)
+        } catch {
+            warn("mic restart failed: \(error) — retrying")
+        }
+    }
+
+    /// AVAudioEngine stops itself when the I/O unit's route changes and only
+    /// then posts this. A change that left the engine running did no harm.
+    private func configurationChanged(_ source: AnyObject?) {
+        guard isRecording, source === engine, !engine.isRunning else { return }
+        rebuild("mic route changed")
+    }
+
+    // MARK: - Writing
+
+    /// Append one file-format buffer, first filling with silence the time the
+    /// capture was down, so the mic track keeps the wall-clock timeline that
+    /// `firstBufferAt` aligns with the system track.
+    private func write(_ buffer: AVAudioPCMBuffer, generation: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard generation == self.generation, let file else { return }
+
+        let now = Date()
+        let frames = AVAudioFramePosition(buffer.frameLength)
+        if let first = _firstBufferAt {
+            if padBeforeNext {
+                padBeforeNext = false
+                // Arrival marks a buffer's end, as it did for the first one.
+                let start = AVAudioFramePosition(now.timeIntervalSince(first) * Self.fileFormat.sampleRate)
+                    + firstFrames - frames
+                let gap = start - framesWritten
+                if gap > AVAudioFramePosition(Self.fileFormat.sampleRate / 50) {
+                    writeSilence(gap, to: file)
+                }
             }
+        } else {
+            _firstBufferAt = now
+            firstFrames = frames
+        }
+        lastBufferAt = now
+        append(buffer, to: file)
+    }
 
-            self.noteLiveness(mono)
+    private func writeSilence(_ frames: AVAudioFramePosition, to file: AVAudioFile) {
+        let chunk = AVAudioFrameCount(Self.fileFormat.sampleRate)
+        guard let zeros = AVAudioPCMBuffer(pcmFormat: Self.fileFormat, frameCapacity: chunk),
+              let data = zeros.floatChannelData?[0]
+        else { return }
+        data.update(repeating: 0, count: Int(chunk))
+        var left = frames
+        while left > 0 {
+            zeros.frameLength = AVAudioFrameCount(min(left, AVAudioFramePosition(chunk)))
+            append(zeros, to: file)
+            left -= AVAudioFramePosition(zeros.frameLength)
+        }
+    }
 
-            do {
-                try file.write(from: mono)
-            } catch {
-                self.warn("mic track write failed: \(error)")
+    /// Caller holds `lock`.
+    private func append(_ buffer: AVAudioPCMBuffer, to file: AVAudioFile) {
+        do {
+            try file.write(from: buffer)
+            framesWritten += AVAudioFramePosition(buffer.frameLength)
+            writeFailed = false
+        } catch {
+            // Once per failure streak: the tap runs ~12 times a second.
+            if !writeFailed { warn("mic track write failed: \(error)") }
+            writeFailed = true
+        }
+    }
+
+    // MARK: - Health
+
+    /// Once a second: if no buffer arrived for `stallTimeout`, capture died
+    /// without a notification (device gone, engine stopped) — rebuild it.
+    /// A long outage is reported once, and so is the recovery.
+    private func checkHealth() {
+        guard isRecording else { return }
+        let now = Date()
+        let last = lock.withLock { lastBufferAt }
+        let flowing = last.map { $0 > attachedAt && now.timeIntervalSince($0) < Self.stallTimeout } ?? false
+
+        if flowing {
+            if let since = outageSince {
+                warn("mic recovered after \(Int(now.timeIntervalSince(since)))s")
+                if outageNotified {
+                    notifyUser(title: "quill", body: "Microphone is back — recording continues.")
+                }
+                outageSince = nil
+                outageNotified = false
             }
+            return
+        }
+
+        guard now.timeIntervalSince(attachedAt) >= Self.stallTimeout else { return }
+        let since = outageSince ?? max(last ?? attachedAt, attachedAt)
+        outageSince = since
+        if !outageNotified, now.timeIntervalSince(since) >= Self.outageNoticeAfter {
+            outageNotified = true
+            notifyUser(title: "quill", body: "Microphone lost — quill keeps trying to reconnect it.")
+        }
+        rebuild("mic delivered no audio for \(Int(now.timeIntervalSince(max(last ?? attachedAt, attachedAt))))s")
+    }
+
+    /// The first second of this capture was digital silence: move to the next
+    /// untried rung, keeping the file. When no rung is left, say so loudly —
+    /// a silent mic track is worth interrupting someone mid-meeting for.
+    private func escalate(generation: Int) {
+        guard isRecording, generation == lock.withLock({ self.generation }) else { return }
+        guard let next = Rung.allCases.first(where: { !tried.contains($0) }) else {
+            warn("mic is delivering digital silence on every capture path — mic track will be empty")
+            if !silenceNotified {
+                silenceNotified = true
+                notifyUser(
+                    title: "quill",
+                    body: "Microphone is recording silence — your side of this session will be empty."
+                )
+            }
+            return
+        }
+        warn("\(rung.rawValue) delivered silence — restarting mic on \(next.rawValue)")
+        detach()
+        do {
+            try attach(next)
+        } catch {
+            warn("mic restart failed: \(error) — retrying")
         }
     }
 
@@ -297,100 +521,102 @@ final class MicRecorder: @unchecked Sendable {
         format.commonFormat == .pcmFormatFloat32 && !format.isInterleaved
     }
 
-    private func reduce(
-        _ buffer: AVAudioPCMBuffer,
-        using downmix: Downmix,
-        to monoFormat: AVAudioFormat
-    ) -> AVAudioPCMBuffer? {
-        switch downmix {
-        case .passthrough:
-            return buffer
-
-        case .firstChannel:
-            guard let source = buffer.floatChannelData?[0],
-                  let out = AVAudioPCMBuffer(
-                      pcmFormat: monoFormat,
-                      frameCapacity: buffer.frameLength
-                  ),
-                  let destination = out.floatChannelData?[0]
-            else { return nil }
-            out.frameLength = buffer.frameLength
-            destination.update(from: source, count: Int(buffer.frameLength))
-            return out
-
-        case .convert(let converter):
-            guard let out = AVAudioPCMBuffer(
-                pcmFormat: monoFormat,
-                frameCapacity: buffer.frameCapacity
-            ) else { return nil }
-            do {
-                try converter.convert(to: out, from: buffer)
-            } catch {
-                warn("mic downmix failed: \(error)")
-                return nil
-            }
-            return out
-        }
-    }
-
-    // MARK: - Liveness
-
-    /// Track signal peak over the first second of the mono track. Every silent
-    /// failure this class defends against arrives as well-formed, on-time
-    /// callbacks full of zeros, so looking at the samples is the only way to
-    /// tell a working route from a broken one.
-    private func noteLiveness(_ buffer: AVAudioPCMBuffer) {
-        guard !livenessSettled else { return }
-        let frames = Int(buffer.frameLength)
-        if let data = buffer.floatChannelData?[0] {
-            for i in 0..<frames {
-                livenessPeak = max(livenessPeak, abs(data[i]))
-            }
-        }
-        livenessFrames += frames
-        guard livenessFrames >= livenessCheckFrames else { return }
-        livenessSettled = true
-        guard livenessPeak == 0 else { return }
-        DispatchQueue.main.async { self.escalate() }
-    }
-
-    /// A full second of digital silence: restart on the next untried rung,
-    /// discarding the silent prefix so the track's timestamps start at real
-    /// audio. When no rung is left, say so loudly — a silent mic track is worth
-    /// interrupting someone mid-meeting for.
-    private func escalate() {
-        guard isRecording else { return }
-        guard let next = Rung.allCases.first(where: { !tried.contains($0) }) else {
-            warn("mic is delivering digital silence on every capture path — mic track will be empty")
-            notifyUser(
-                title: "quill",
-                body: "Microphone is recording silence — your side of this session will be empty."
-            )
-            return
-        }
-        warn("\(rung.rawValue) delivered silence — restarting mic on \(next.rawValue)")
-        restart { try self.attach(next) }
-    }
-
-    /// Tear the engine down and rebuild it, discarding whatever silence was
-    /// already written.
-    private func restart(_ rebuild: () throws -> Void) {
-        engine.stop()
-        engine.inputNode.removeTap(onBus: 0)
-        file = nil
-        firstBufferAt = nil
-        if let url {
-            try? FileManager.default.removeItem(at: url)
-        }
-        do {
-            try rebuild()
-        } catch {
-            warn("mic restart failed: \(error) — session continues without mic track")
-            file = nil
-        }
-    }
-
     private func warn(_ message: String) {
         FileHandle.standardError.write(Data("warning: \(message)\n".utf8))
+    }
+
+    // MARK: - Capture
+
+    /// One engine's path from tap buffer to file-format buffer, plus its
+    /// liveness check. Touched only on that engine's tap thread.
+    private final class Capture: @unchecked Sendable {
+        let generation: Int
+        private let downmix: Downmix?
+        private let monoFormat: AVAudioFormat
+        private let resampler: AVAudioConverter?
+
+        private var livenessFrames = 0
+        private var livenessPeak: Float = 0
+        private var livenessSettled = false
+
+        init(generation: Int, downmix: Downmix?, monoFormat: AVAudioFormat, resampler: AVAudioConverter?) {
+            self.generation = generation
+            self.downmix = downmix
+            self.monoFormat = monoFormat
+            self.resampler = resampler
+        }
+
+        /// Tap buffer → mono at the route's rate → the file's rate.
+        func toFileFormat(_ buffer: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
+            guard let mono = reduce(buffer) else { return nil }
+            guard let resampler else { return mono }
+
+            let ratio = MicRecorder.fileFormat.sampleRate / monoFormat.sampleRate
+            guard let out = AVAudioPCMBuffer(
+                pcmFormat: MicRecorder.fileFormat,
+                frameCapacity: AVAudioFrameCount(Double(mono.frameLength) * ratio) + 32
+            ) else { return nil }
+            // The input block runs synchronously inside `convert`, on this
+            // thread; it is @Sendable only by its declaration.
+            nonisolated(unsafe) var fed = false
+            nonisolated(unsafe) let input = mono
+            var error: NSError?
+            let status = resampler.convert(to: out, error: &error) { _, inputStatus in
+                if fed {
+                    inputStatus.pointee = .noDataNow
+                    return nil
+                }
+                fed = true
+                inputStatus.pointee = .haveData
+                return input
+            }
+            guard status != .error, out.frameLength > 0 else { return nil }
+            return out
+        }
+
+        private func reduce(_ buffer: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
+            switch downmix {
+            case nil, .passthrough:
+                return buffer
+
+            case .firstChannel:
+                guard let source = buffer.floatChannelData?[0],
+                      let out = AVAudioPCMBuffer(pcmFormat: monoFormat, frameCapacity: buffer.frameLength),
+                      let destination = out.floatChannelData?[0]
+                else { return nil }
+                out.frameLength = buffer.frameLength
+                destination.update(from: source, count: Int(buffer.frameLength))
+                return out
+
+            case .convert(let converter):
+                guard let out = AVAudioPCMBuffer(pcmFormat: monoFormat, frameCapacity: buffer.frameCapacity)
+                else { return nil }
+                do {
+                    try converter.convert(to: out, from: buffer)
+                } catch {
+                    return nil
+                }
+                return out
+            }
+        }
+
+        /// Track the signal peak over this capture's first second. Every
+        /// silent failure arrives as well-formed, on-time callbacks full of
+        /// zeros, so looking at the samples is the only way to tell a working
+        /// route from a broken one. True exactly once, when that second was
+        /// digital silence.
+        func noteLiveness(_ buffer: AVAudioPCMBuffer) -> Bool {
+            guard !livenessSettled else { return false }
+            let frames = Int(buffer.frameLength)
+            if let data = buffer.floatChannelData?[0] {
+                for i in 0..<frames {
+                    livenessPeak = max(livenessPeak, abs(data[i]))
+                }
+            }
+            livenessFrames += frames
+            guard livenessFrames >= Int(MicRecorder.fileFormat.sampleRate) else { return false }
+            livenessSettled = true
+            return livenessPeak == 0
+        }
     }
 }
