@@ -160,6 +160,10 @@ actor TranscriptionCoordinator {
                 FileHandle.standardError.write(Data(
                     "warning: whisper unavailable (\(error)) — falling back to parakeet\n".utf8
                 ))
+                notifyUser(
+                    title: "quill — whisper unavailable",
+                    body: "Transcribing with parakeet, which handles English only. Run `quill doctor`."
+                )
                 engine = ParakeetEngine()
             }
         case "parakeet":
@@ -168,6 +172,10 @@ actor TranscriptionCoordinator {
             FileHandle.standardError.write(Data(
                 "warning: unknown transcription engine \"\(configured)\" — using parakeet\n".utf8
             ))
+            notifyUser(
+                title: "quill — unknown transcription engine",
+                body: "\"\(configured)\" in config.json — transcribing with parakeet (English only)."
+            )
             engine = ParakeetEngine()
         }
 

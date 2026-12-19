@@ -88,103 +88,60 @@ final class MicRecorder: @unchecked Sendable {
         interleaved: false
     )!
 
-    /// No buffer for this long means capture died without telling us.
-    private static let stallTimeout: TimeInterval = 3
-    /// Tell the user once the mic has been gone this long.
-    private static let outageNoticeAfter: TimeInterval = 10
-
     // Main-thread state.
     private var engine = AVAudioEngine()
     private var configObserver: NSObjectProtocol?
-    private var watchdog: Timer?
-    private var url: URL?
+    private var writer: TrackWriter?
+    private var watchdog: CaptureWatchdog?
     private(set) var isRecording = false
     private var rung: Rung = .raw
     /// Rungs already attempted on this route, so escalation always moves on
     /// and can never cycle between two paths. Cleared when the route changes.
     private var tried: Set<Rung> = []
-    /// When the current capture was (re)built; a stall counts from here.
-    private var attachedAt = Date()
-    /// Start of the current mic outage, nil while audio flows.
-    private var outageSince: Date?
-    private var outageNotified = false
     private var silenceNotified = false
-
-    // Writer state, shared between the tap thread and main; guarded by `lock`.
-    private let lock = NSLock()
-    private var file: AVAudioFile?
-    /// Only buffers of the current capture are written; a late buffer from a
-    /// torn-down engine is dropped.
-    private var generation = 0
-    private var framesWritten: AVAudioFramePosition = 0
-    private var firstFrames: AVAudioFramePosition = 0
-    /// The next buffer is the first of a rebuilt capture: fill the gap first.
-    private var padBeforeNext = false
-    private var lastBufferAt: Date?
-    private var writeFailed = false
-    private var _firstBufferAt: Date?
 
     /// Wall-clock time of the first captured buffer — the track's true start,
     /// used to offset-align the two tracks' transcript timestamps.
-    var firstBufferAt: Date? { lock.withLock { _firstBufferAt } }
+    var firstBufferAt: Date? { writer?.firstBufferAt }
 
     /// Start capturing the mic, encoding AAC into `url` (use a .caf extension
     /// — CAF needs no finalization pass, so a crash loses nothing written).
     func start(writingTo url: URL) throws {
         guard !isRecording else { return }
-        self.url = url
-        let newFile: AVAudioFile
+        let writer: TrackWriter
         do {
-            newFile = try AVAudioFile(
-                forWriting: url,
-                settings: [
-                    AVFormatIDKey: kAudioFormatMPEG4AAC,
-                    AVSampleRateKey: Self.fileFormat.sampleRate,
-                    AVNumberOfChannelsKey: 1,
-                ],
-                commonFormat: Self.fileFormat.commonFormat,
-                interleaved: Self.fileFormat.isInterleaved
-            )
+            writer = try TrackWriter(url: url, format: Self.fileFormat)
         } catch {
             throw RecorderError.fileCreationFailed(error)
         }
-        lock.withLock {
-            file = newFile
-            framesWritten = 0
-            firstFrames = 0
-            padBeforeNext = false
-            lastBufferAt = nil
-            writeFailed = false
-            _firstBufferAt = nil
-        }
+        self.writer = writer
         tried = []
-        outageSince = nil
-        outageNotified = false
         silenceNotified = false
         do {
             try attach(Self.preferredRung)
         } catch {
-            lock.withLock { file = nil }
+            writer.close()
             throw error
         }
         isRecording = true
 
-        let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
-            self?.checkHealth()
-        }
-        // Common modes: the default mode pauses while the menu is open.
-        RunLoop.main.add(timer, forMode: .common)
-        watchdog = timer
+        let watchdog = CaptureWatchdog(
+            track: "Microphone",
+            lostMessage: "Your side is not being recorded — quill keeps trying to reconnect the mic.",
+            writer: writer
+        ) { [weak self] reason in self?.rebuild(reason) }
+        watchdog.start()
+        self.watchdog = watchdog
     }
 
     /// Stop capturing and finalize the file. Idempotent.
     func stop() {
         guard isRecording else { return }
         isRecording = false
-        watchdog?.invalidate()
+        watchdog?.stop()
         watchdog = nil
         detach()
-        lock.withLock { file = nil }
+        writer?.close()
     }
 
     private static var preferredRung: Rung {
@@ -199,7 +156,7 @@ final class MicRecorder: @unchecked Sendable {
     private func attach(_ requested: Rung) throws {
         var rung = requested
         tried.insert(rung)
-        attachedAt = Date()
+        watchdog?.noteAttached()
 
         let engine = AVAudioEngine()
         let input = engine.inputNode
@@ -275,13 +232,9 @@ final class MicRecorder: @unchecked Sendable {
             downmix = strategy
         }
 
+        guard let writer else { return }
         let capture = Capture(
-            generation: lock.withLock { () -> Int in
-                generation += 1
-                // A rebuilt capture continues the open file: pad the gap.
-                padBeforeNext = _firstBufferAt != nil
-                return generation
-            },
+            generation: writer.beginCapture(),
             downmix: downmix,
             monoFormat: monoFormat,
             resampler: resampler
@@ -293,7 +246,7 @@ final class MicRecorder: @unchecked Sendable {
         ) { [weak self] buffer, _ in
             guard let self, let mono = capture.toFileFormat(buffer) else { return }
             let silent = capture.noteLiveness(mono)
-            self.write(mono, generation: capture.generation)
+            writer.write(mono, generation: capture.generation)
             if silent {
                 DispatchQueue.main.async { self.escalate(generation: capture.generation) }
             }
@@ -357,102 +310,11 @@ final class MicRecorder: @unchecked Sendable {
         rebuild("mic route changed")
     }
 
-    // MARK: - Writing
-
-    /// Append one file-format buffer, first filling with silence the time the
-    /// capture was down, so the mic track keeps the wall-clock timeline that
-    /// `firstBufferAt` aligns with the system track.
-    private func write(_ buffer: AVAudioPCMBuffer, generation: Int) {
-        lock.lock()
-        defer { lock.unlock() }
-        guard generation == self.generation, let file else { return }
-
-        let now = Date()
-        let frames = AVAudioFramePosition(buffer.frameLength)
-        if let first = _firstBufferAt {
-            if padBeforeNext {
-                padBeforeNext = false
-                // Arrival marks a buffer's end, as it did for the first one.
-                let start = AVAudioFramePosition(now.timeIntervalSince(first) * Self.fileFormat.sampleRate)
-                    + firstFrames - frames
-                let gap = start - framesWritten
-                if gap > AVAudioFramePosition(Self.fileFormat.sampleRate / 50) {
-                    writeSilence(gap, to: file)
-                }
-            }
-        } else {
-            _firstBufferAt = now
-            firstFrames = frames
-        }
-        lastBufferAt = now
-        append(buffer, to: file)
-    }
-
-    private func writeSilence(_ frames: AVAudioFramePosition, to file: AVAudioFile) {
-        let chunk = AVAudioFrameCount(Self.fileFormat.sampleRate)
-        guard let zeros = AVAudioPCMBuffer(pcmFormat: Self.fileFormat, frameCapacity: chunk),
-              let data = zeros.floatChannelData?[0]
-        else { return }
-        data.update(repeating: 0, count: Int(chunk))
-        var left = frames
-        while left > 0 {
-            zeros.frameLength = AVAudioFrameCount(min(left, AVAudioFramePosition(chunk)))
-            append(zeros, to: file)
-            left -= AVAudioFramePosition(zeros.frameLength)
-        }
-    }
-
-    /// Caller holds `lock`.
-    private func append(_ buffer: AVAudioPCMBuffer, to file: AVAudioFile) {
-        do {
-            try file.write(from: buffer)
-            framesWritten += AVAudioFramePosition(buffer.frameLength)
-            writeFailed = false
-        } catch {
-            // Once per failure streak: the tap runs ~12 times a second.
-            if !writeFailed { warn("mic track write failed: \(error)") }
-            writeFailed = true
-        }
-    }
-
-    // MARK: - Health
-
-    /// Once a second: if no buffer arrived for `stallTimeout`, capture died
-    /// without a notification (device gone, engine stopped) — rebuild it.
-    /// A long outage is reported once, and so is the recovery.
-    private func checkHealth() {
-        guard isRecording else { return }
-        let now = Date()
-        let last = lock.withLock { lastBufferAt }
-        let flowing = last.map { $0 > attachedAt && now.timeIntervalSince($0) < Self.stallTimeout } ?? false
-
-        if flowing {
-            if let since = outageSince {
-                warn("mic recovered after \(Int(now.timeIntervalSince(since)))s")
-                if outageNotified {
-                    notifyUser(title: "quill", body: "Microphone is back — recording continues.")
-                }
-                outageSince = nil
-                outageNotified = false
-            }
-            return
-        }
-
-        guard now.timeIntervalSince(attachedAt) >= Self.stallTimeout else { return }
-        let since = outageSince ?? max(last ?? attachedAt, attachedAt)
-        outageSince = since
-        if !outageNotified, now.timeIntervalSince(since) >= Self.outageNoticeAfter {
-            outageNotified = true
-            notifyUser(title: "quill", body: "Microphone lost — quill keeps trying to reconnect it.")
-        }
-        rebuild("mic delivered no audio for \(Int(now.timeIntervalSince(max(last ?? attachedAt, attachedAt))))s")
-    }
-
     /// The first second of this capture was digital silence: move to the next
     /// untried rung, keeping the file. When no rung is left, say so loudly —
     /// a silent mic track is worth interrupting someone mid-meeting for.
     private func escalate(generation: Int) {
-        guard isRecording, generation == lock.withLock({ self.generation }) else { return }
+        guard isRecording, generation == writer?.currentGeneration else { return }
         guard let next = Rung.allCases.first(where: { !tried.contains($0) }) else {
             warn("mic is delivering digital silence on every capture path — mic track will be empty")
             if !silenceNotified {

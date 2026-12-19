@@ -45,18 +45,24 @@ struct Run: ParsableCommand {
 
         let controller = AppController(root: root)
 
-        let sigint = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
-        sigint.setEventHandler {
-            FileHandle.standardError.write(Data("\nshutting down\n".utf8))
-            MainActor.assumeIsolated { controller.shutdown() }
+        // SIGTERM is what launchd sends at logout, shutdown and restart of
+        // the agent: finish the session cleanly instead of dying mid-file.
+        let signalSources = [SIGINT, SIGTERM].map { number in
+            let source = DispatchSource.makeSignalSource(signal: number, queue: .main)
+            source.setEventHandler {
+                FileHandle.standardError.write(Data("\nshutting down\n".utf8))
+                MainActor.assumeIsolated { controller.shutdown() }
+            }
+            source.resume()
+            signal(number, SIG_IGN)
+            return source
         }
-        sigint.resume()
-        signal(SIGINT, SIG_IGN)
 
         FileHandle.standardError.write(Data(
             "quill up · recordings → \(root.path) · ^C to quit\n".utf8
         ))
         app.run()
+        withExtendedLifetime(signalSources) {}
     }
 }
 
@@ -84,9 +90,15 @@ final class AppController {
     private var session: RecordingSession?
     private var ticker: Timer?
     private var callDetector: CallDetector?
-    /// The live session was started by the call detector, so the end of the
-    /// call stops it. A manual recording is never stopped by the detector.
-    private var autoStarted = false
+    /// Name of the call that started the live session ("WhatsApp"), so the
+    /// end of the call stops it. Nil for a manual recording, which the
+    /// detector never stops.
+    private var autoCall: String?
+    /// Whole hours of recording already announced by the long-session reminder.
+    private var remindedHours = 0
+
+    private static let reminderEveryHours = 2
+    private static let lowDiskBytes: Int64 = 2_000_000_000
 
     init(root: URL) {
         self.root = root
@@ -94,6 +106,14 @@ final class AppController {
         menuBar.onOpenFolder = { [weak self] in self?.openFolder() }
         menuBar.onQuit = { [weak self] in self?.shutdown() }
         menuBar.update(recording: false, elapsed: nil)
+
+        for session in RecordingSession.recoverInterrupted(root: root) {
+            FileHandle.standardError.write(Data("recovered interrupted session \(session.name)\n".utf8))
+            notifyUser(
+                title: "quill — recording was interrupted",
+                body: "\(session.name): saved \(formatDuration(session.duration)); it will be transcribed."
+            )
+        }
 
         if Config.autoRecord() {
             let detector = CallDetector()
@@ -130,19 +150,16 @@ final class AppController {
     private func callStarted(_ name: String) {
         guard session == nil else { return }
         FileHandle.standardError.write(Data("call detected · \(name)\n".utf8))
-        startSession()
-        guard session != nil else { return }
-        autoStarted = true
-        notifyUser(title: "quill — recording", body: "\(name) call started")
+        startSession(call: name)
     }
 
     private func callEnded() {
-        guard autoStarted else { return }
+        guard autoCall != nil else { return }
         FileHandle.standardError.write(Data("call ended\n".utf8))
         stopSession()
     }
 
-    private func startSession() {
+    private func startSession(call: String? = nil) {
         do {
             let newSession = try RecordingSession(root: root)
             try newSession.start()
@@ -153,6 +170,13 @@ final class AppController {
             notifyUser(title: "quill — recording failed", body: "\(error)")
             return
         }
+        autoCall = call
+        remindedHours = 0
+        notifyUser(
+            title: "quill — recording",
+            body: (call.map { "\($0) call · " } ?? "") + "mic and system audio"
+        )
+        warnIfLowDisk()
 
         menuBar.update(recording: true, elapsed: "0:00")
         ticker = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
@@ -162,13 +186,21 @@ final class AppController {
 
     private func stopSession() {
         guard let session else { return }
-        session.stop()
-        let elapsed = Self.format(Date().timeIntervalSince(session.startedAt))
+        let problems = session.stop()
+        let elapsed = formatDuration(Date().timeIntervalSince(session.startedAt))
         FileHandle.standardError.write(Data(
             "○ stopped · \(elapsed) · \(session.dir.path)\n".utf8
         ))
+        notifyUser(
+            title: autoCall.map { "quill — \($0) call ended" } ?? "quill — saved",
+            body: "\(elapsed) · \(session.dir.lastPathComponent)"
+        )
+        if !problems.isEmpty {
+            FileHandle.standardError.write(Data("track check: \(problems.joined(separator: " "))\n".utf8))
+            notifyUser(title: "quill — recording problem", body: problems.joined(separator: " "))
+        }
         self.session = nil
-        autoStarted = false
+        autoCall = nil
         ticker?.invalidate()
         ticker = nil
         menuBar.update(recording: false, elapsed: nil)
@@ -192,9 +224,27 @@ final class AppController {
 
     private func tick() {
         guard let session else { return }
-        menuBar.update(
-            recording: true,
-            elapsed: Self.format(Date().timeIntervalSince(session.startedAt))
+        let elapsed = Date().timeIntervalSince(session.startedAt)
+        menuBar.update(recording: true, elapsed: formatDuration(elapsed))
+
+        // A reminder for the recording nobody remembered to stop.
+        let hours = Int(elapsed / 3600)
+        if hours >= remindedHours + Self.reminderEveryHours {
+            remindedHours = hours
+            notifyUser(title: "quill — still recording", body: formatDuration(elapsed))
+        }
+    }
+
+    /// Recording keeps going on a full disk until writes fail; say it early.
+    private func warnIfLowDisk() {
+        guard let free = try? root.resourceValues(
+            forKeys: [.volumeAvailableCapacityForImportantUsageKey]
+        ).volumeAvailableCapacityForImportantUsage,
+            free < Self.lowDiskBytes
+        else { return }
+        notifyUser(
+            title: "quill — low disk space",
+            body: "\(free / 1_000_000) MB free — an hour of recording needs about 70 MB, transcription models need more."
         )
     }
 
@@ -203,11 +253,4 @@ final class AppController {
         NSWorkspace.shared.open(root)
     }
 
-    private static func format(_ interval: TimeInterval) -> String {
-        let total = Int(interval)
-        let h = total / 3600, m = (total % 3600) / 60, s = total % 60
-        return h > 0
-            ? String(format: "%d:%02d:%02d", h, m, s)
-            : String(format: "%d:%02d", m, s)
-    }
 }

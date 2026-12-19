@@ -49,6 +49,22 @@ speaker-identification model. CAF on purpose: unlike m4a, it needs no
 finalization pass — if the process dies mid-meeting, everything already
 written is still readable.
 
+## Notifications
+
+quill tells you, through macOS notifications:
+
+- **Recording:** started (with the call name under `auto_record`), saved
+  with its length, and a reminder every 2 hours of a recording still running.
+- **Problems while recording:** the mic or system audio lost for more than
+  10 seconds (and back), the mic recording only digital silence, less than
+  2 GB of free disk at start.
+- **Problems found at stop:** a track that holds much less audio than the
+  session lasted ("Your mic recorded 0:07 of 1:06:37").
+- **Problems found later:** a session interrupted by a crash or shutdown
+  (saved and queued for transcription at the next launch), quill unable to
+  read a browser's tabs to detect Google Meet, whisper unavailable so
+  parakeet transcribes instead, and transcript ready or failed.
+
 ## Transcription
 
 Built in, on-device, automatic. Two engines ship, selected by
@@ -174,9 +190,10 @@ quill install --uninstall
   music, all of it. Don't play Spotify during meetings (or ask for a
   per-process picker if it bothers you).
 - When the mic route changes mid-recording (a call app opens its voice unit,
-  a headset connects), macOS stops quill's mic capture. quill restarts it,
-  fills the gap with silence so both tracks stay aligned, and notifies you if
-  the mic stays gone for more than 10 seconds.
+  a headset connects), macOS stops quill's mic capture. quill restarts it —
+  and the system tap too, if its buffers stop — fills the gap with silence so
+  both tracks stay aligned, and notifies you if a track stays gone for more
+  than 10 seconds.
 - If recordings come out silent, check System Settings → Privacy & Security →
   Screen & System Audio Recording.
 - Parakeet v2 is English-only. Other languages will come with the Whisper

@@ -139,6 +139,7 @@ final class CallDetector {
                     FileHandle.standardError.write(Data(
                         "meet tab check failed for \(browser): \(message.trimmingCharacters(in: .whitespacesAndNewlines)) — allow quill in System Settings → Privacy & Security → Automation\n".utf8
                     ))
+                    DispatchQueue.main.async { tabCheckFailed(browser) }
                 }
             } catch {
                 FileHandle.standardError.write(Data("meet tab check failed for \(browser): \(error)\n".utf8))
@@ -146,6 +147,21 @@ final class CallDetector {
             let found = urls.contains("://meet.google.com/")
             DispatchQueue.main.async { completion(found) }
         }
+    }
+
+    /// Browsers already reported as unreadable during this run.
+    @MainActor private static var reportedBrowsers: Set<String> = []
+
+    /// Without the Automation permission quill can never see a Meet tab, so
+    /// it would silently never record Meet. Say so, once per browser.
+    @MainActor private static func tabCheckFailed(_ browser: String) {
+        guard reportedBrowsers.insert(browser).inserted else { return }
+        let name = NSRunningApplication.runningApplications(withBundleIdentifier: browser)
+            .first?.localizedName ?? browser
+        notifyUser(
+            title: "quill — can't detect Google Meet",
+            body: "quill can't read the \(name) tabs. Allow quill in System Settings → Privacy & Security → Automation."
+        )
     }
 
     // MARK: - Core Audio
