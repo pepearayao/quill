@@ -111,42 +111,96 @@ final class CallDetector {
 
     // MARK: - Google Meet tab check
 
-    /// Ask `browser` through AppleScript whether any tab shows Google Meet.
-    /// Runs osascript off the main thread; the first run triggers the macOS
-    /// Automation prompt for that browser.
+    /// Scripting codes of a browser's tab class and its URL property, from
+    /// the browser's scripting dictionary. Windows are `cwin` everywhere.
+    nonisolated private static func tabCodes(of browser: String) -> (tab: FourCharCode, url: FourCharCode) {
+        browser == "com.apple.Safari"
+            ? (code("bTab"), code("pURL"))
+            : (code("CrTb"), code("URL "))
+    }
+
+    /// Ask every running instance of `browser` whether any tab shows Google
+    /// Meet. `tell application id` reaches only one instance, and a second
+    /// instance is common: automation tools run their own Brave or Chrome
+    /// with a separate profile. So the Apple event is sent to each instance
+    /// by process ID. Runs off the main thread; the first event triggers the
+    /// macOS Automation prompt for that browser.
     private static func hasMeetTab(in browser: String, completion: @escaping @MainActor (Bool) -> Void) {
-        // `tell application` launches an app that is not running.
-        guard !NSRunningApplication.runningApplications(withBundleIdentifier: browser).isEmpty else {
+        let pids = NSRunningApplication.runningApplications(withBundleIdentifier: browser)
+            .map(\.processIdentifier)
+        guard !pids.isEmpty else {
             completion(false)
             return
         }
+        let codes = tabCodes(of: browser)
         DispatchQueue.global(qos: .userInitiated).async {
-            let task = Process()
-            task.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-            task.arguments = ["-e", "tell application id \"\(browser)\" to get URL of every tab of every window"]
-            let out = Pipe()
-            let err = Pipe()
-            task.standardOutput = out
-            task.standardError = err
-            var urls = ""
-            do {
-                try task.run()
-                // Drain before waiting: hundreds of tabs can fill the pipe.
-                urls = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-                let message = String(decoding: err.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-                task.waitUntilExit()
-                if task.terminationStatus != 0 {
+            var found = false
+            var denied = false
+            for pid in pids {
+                switch tabURLs(pid: pid, tab: codes.tab, url: codes.url) {
+                case .success(let urls):
+                    found = found || urls.contains { $0.contains("://meet.google.com/") }
+                case .failure(let error):
                     FileHandle.standardError.write(Data(
-                        "meet tab check failed for \(browser): \(message.trimmingCharacters(in: .whitespacesAndNewlines)) — allow quill in System Settings → Privacy & Security → Automation\n".utf8
+                        "meet tab check failed for \(browser) pid \(pid): \(error)\n".utf8
                     ))
-                    DispatchQueue.main.async { tabCheckFailed(browser) }
+                    denied = denied || error.code == Int(errAEEventNotPermitted)
                 }
-            } catch {
-                FileHandle.standardError.write(Data("meet tab check failed for \(browser): \(error)\n".utf8))
             }
-            let found = urls.contains("://meet.google.com/")
-            DispatchQueue.main.async { completion(found) }
+            DispatchQueue.main.async {
+                if denied && !found { tabCheckFailed(browser) }
+                completion(found)
+            }
         }
+    }
+
+    /// `get URL of every tab of every window` as a raw Apple event to one
+    /// process.
+    nonisolated private static func tabURLs(pid: pid_t, tab: FourCharCode, url: FourCharCode) -> Result<[String], NSError> {
+        func every(_ cls: FourCharCode, of container: NSAppleEventDescriptor) -> NSAppleEventDescriptor {
+            let spec = NSAppleEventDescriptor.record().coerce(toDescriptorType: typeObjectSpecifier)!
+            spec.setDescriptor(NSAppleEventDescriptor(typeCode: cls), forKeyword: code("want"))
+            spec.setDescriptor(container, forKeyword: code("from"))
+            spec.setDescriptor(NSAppleEventDescriptor(enumCode: code("indx")), forKeyword: code("form"))
+            spec.setDescriptor(NSAppleEventDescriptor(descriptorType: code("abso"), bytes: [code("all ")], length: 4)!, forKeyword: code("seld"))
+            return spec
+        }
+        let windows = every(code("cwin"), of: NSAppleEventDescriptor.null())
+        let tabs = every(tab, of: windows)
+        let property = NSAppleEventDescriptor.record().coerce(toDescriptorType: typeObjectSpecifier)!
+        property.setDescriptor(NSAppleEventDescriptor(typeCode: code("prop")), forKeyword: code("want"))
+        property.setDescriptor(tabs, forKeyword: code("from"))
+        property.setDescriptor(NSAppleEventDescriptor(enumCode: code("prop")), forKeyword: code("form"))
+        property.setDescriptor(NSAppleEventDescriptor(typeCode: url), forKeyword: code("seld"))
+
+        let event = NSAppleEventDescriptor(
+            eventClass: kAECoreSuite,
+            eventID: kAEGetData,
+            targetDescriptor: NSAppleEventDescriptor(processIdentifier: pid),
+            returnID: AEReturnID(kAutoGenerateReturnID),
+            transactionID: AETransactionID(kAnyTransactionID)
+        )
+        event.setParam(property, forKeyword: keyDirectObject)
+        do {
+            let reply = try event.sendEvent(options: [.waitForReply, .canInteract], timeout: 10)
+            return .success(strings(in: reply.paramDescriptor(forKeyword: keyDirectObject)))
+        } catch {
+            return .failure(error as NSError)
+        }
+    }
+
+    /// Flatten the nested lists of a reply (windows → tabs → URL) to strings.
+    nonisolated private static func strings(in descriptor: NSAppleEventDescriptor?) -> [String] {
+        guard let descriptor else { return [] }
+        if descriptor.descriptorType == typeAEList {
+            guard descriptor.numberOfItems > 0 else { return [] }
+            return (1...descriptor.numberOfItems).flatMap { strings(in: descriptor.atIndex($0)) }
+        }
+        return descriptor.stringValue.map { [$0] } ?? []
+    }
+
+    nonisolated private static func code(_ text: String) -> FourCharCode {
+        text.utf8.reduce(0) { $0 << 8 | FourCharCode($1) }
     }
 
     /// Browsers already reported as unreadable during this run.
